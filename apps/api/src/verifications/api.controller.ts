@@ -420,11 +420,32 @@ export class ApiController {
       throw new BadRequestException(err.message || `Failed to verify ${service}`);
     }
 
+    // 5. Cache verified record
+    if (identifier && result?.data) {
+      await this.identityCacheService.setCachedRecord(orgId, env, service, identifier, result.data, 'direct');
+    }
+
     // 5. Cache verified record & save audit log in parallel (with heavy blobs stripped)
     const persistStart = Date.now();
     const latencyMs = Math.max(35, Date.now() - startTime);
     const rawData = result?.data || result;
 
+    await this.logRepository.save({
+      org_id: orgId,
+      environment: env,
+      api_key_id: req.apiKeyId || 'api_key',
+      serviceType: service,
+      status: VerificationStatus.SUCCESS,
+      upstreamProvider: 'direct',
+      isCached: false,
+      source: 'LIVE',
+      costDeducted: finalPrice,
+      latencyMs,
+      cacheKey: this.identityCacheService.generateKey(orgId, env, service, identifier),
+      idempotencyKey: req.headers?.['idempotency-key'] || undefined,
+      requestPayload: payload,
+      responsePayload: rawData ? encryptPayload(sanitizeIdentityRetention(rawData)) : null,
+    });
     await Promise.all([
       identifier && result?.data
         ? this.identityCacheService.setCachedRecord(orgId, env, service, identifier, result.data, 'direct').catch(() => {})

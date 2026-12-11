@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException, InternalServerErrorException, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, BadRequestException, InternalServerErrorException, NotFoundException, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, In } from 'typeorm';
 import { Wallet } from './entities/wallet.entity';
@@ -14,8 +14,10 @@ import * as crypto from 'crypto';
 import axios from 'axios';
 
 @Injectable()
-export class BillingService {
+export class BillingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(BillingService.name);
+  private autoDvaSyncTimer: NodeJS.Timeout | null = null;
+  private isAutoDvaSyncRunning = false;
 
   constructor(
     private dataSource: DataSource,
@@ -36,6 +38,85 @@ export class BillingService {
     private notificationsService: NotificationsService,
     private paystackService: PaystackService,
   ) {}
+
+  onModuleInit() {
+    // Automatically reconcile incoming DVA transfers every 25s as a safety net alongside Paystack webhooks
+    if (process.env.NODE_ENV === 'test' || process.env.JEST_WORKER_ID) return;
+    this.autoDvaSyncTimer = setInterval(() => {
+      this.autoReconcileDvaDeposits().catch(() => {});
+    }, 25_000);
+    if (typeof this.autoDvaSyncTimer.unref === 'function') {
+      this.autoDvaSyncTimer.unref();
+    }
+    // Run an initial check 5s after startup
+    const initTimer = setTimeout(() => {
+      this.autoReconcileDvaDeposits().catch(() => {});
+    }, 5_000);
+    if (typeof initTimer.unref === 'function') {
+      initTimer.unref();
+    }
+  }
+
+  onModuleDestroy() {
+    if (this.autoDvaSyncTimer) {
+      clearInterval(this.autoDvaSyncTimer);
+      this.autoDvaSyncTimer = null;
+    }
+  }
+
+  async autoReconcileDvaDeposits(): Promise<void> {
+    if (this.isAutoDvaSyncRunning) return;
+    this.isAutoDvaSyncRunning = true;
+    try {
+      const recentTxs = await this.paystackService.fetchRecentTransactions(25);
+      if (!recentTxs.length) return;
+
+      const orgs = await this.orgRepository.find({ relations: { users: true } });
+      for (const tx of recentTxs) {
+        if (tx.status !== 'success' || !tx.reference) continue;
+
+        const isDvaTx =
+          tx.channel === 'dedicated_nuban' ||
+          Boolean(tx.dvaAccountNumber) ||
+          Boolean(tx.customerEmail && tx.customerEmail.toLowerCase().startsWith('org-'));
+        if (!isDvaTx) continue;
+
+        const existing = await this.transactionRepository.findOne({ where: { referenceId: tx.reference } });
+        if (existing) continue;
+
+        const matchedOrg = orgs.find((o) => {
+          const dva = (o.complianceData as any)?.dva;
+          if (tx.dvaAccountNumber && dva?.accountNumber === tx.dvaAccountNumber) return true;
+          if (tx.customerCode && dva?.customerCode === tx.customerCode) return true;
+          const prefixEmail = `org-${o.id.slice(0, 8)}@verixaid.com`.toLowerCase();
+          if (tx.customerEmail && tx.customerEmail.toLowerCase() === prefixEmail) return true;
+          if (tx.customerEmail && o.users?.some((u) => u.email?.toLowerCase() === tx.customerEmail?.toLowerCase())) return true;
+          return false;
+        });
+
+        if (!matchedOrg) continue;
+
+        const notifyEmail = matchedOrg.users?.[0]?.email || tx.customerEmail || '';
+        await this.handleSuccessfulTopup(
+          notifyEmail,
+          tx.amount,
+          tx.reference,
+          matchedOrg.id,
+          {
+            dvaAccountNumber: tx.dvaAccountNumber || (matchedOrg.complianceData as any)?.dva?.accountNumber,
+            customerCode: tx.customerCode || (matchedOrg.complianceData as any)?.dva?.customerCode,
+            channel: tx.channel || 'dedicated_nuban',
+            description: 'Dedicated Bank Transfer (DVA)',
+          },
+        );
+        this.logger.log(`Auto-confirmed DVA deposit ${tx.reference} (₦${tx.amount}) for org ${matchedOrg.id}`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`Auto DVA reconcile cycle skipped: ${err?.message}`);
+    } finally {
+      this.isAutoDvaSyncRunning = false;
+    }
+  }
 
   private cachedConfigs: Record<string, string> | null = null;
   private configCacheExpiresAt = 0;
@@ -603,17 +684,7 @@ export class BillingService {
         }
       }
 
-      // 6. Fallback: check first active organization
-      if (!targetOrgId) {
-        const firstOrg = await queryRunner.manager.findOne(Organization, {
-          relations: { users: true },
-        });
-        if (firstOrg) {
-          targetOrgId = firstOrg.id;
-          targetEmail = targetEmail || firstOrg.users?.[0]?.email || 'finance@verixa.internal';
-        }
-      }
-
+      // 6. Do not blindly credit unrelated organizations on unmatched webhook/poller payloads
       if (!targetOrgId) {
         throw new Error('Organization not found for topup webhook');
       }
@@ -650,8 +721,17 @@ export class BillingService {
 
       await queryRunner.commitTransaction();
 
-      if (targetEmail) {
-        await this.notificationsService.sendTopUpSuccessEmail(targetEmail, amountNgx, wallet.balance).catch(() => {});
+      // Resolve real user email(s) so synthetic org-xxx@verixaid.com Paystack emails still notify the actual user
+      const orgWithUsers = await this.orgRepository.findOne({
+        where: { id: targetOrgId },
+        relations: { users: true },
+      });
+      const recipientEmail =
+        orgWithUsers?.users?.[0]?.email ||
+        (targetEmail && !targetEmail.toLowerCase().startsWith('org-') ? targetEmail : null);
+
+      if (recipientEmail) {
+        await this.notificationsService.sendTopUpSuccessEmail(recipientEmail, amountNgx, wallet.balance).catch(() => {});
       }
 
       this.dispatchClientWebhook(targetOrgId, {

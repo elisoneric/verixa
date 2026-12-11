@@ -249,7 +249,10 @@ export class PaystackService {
         channel: d.channel,
         customerEmail: d.customer?.email,
         customerCode: d.customer?.customer_code,
-        dvaAccountNumber: d.dedicated_account?.account_number,
+        dvaAccountNumber:
+          d.dedicated_account?.account_number ||
+          d.authorization?.receiver_bank_account_number ||
+          d.metadata?.receiver_account_number,
         paidAt: d.paid_at,
       }));
     } catch (err: any) {

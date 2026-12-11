@@ -21,8 +21,6 @@ export default function BillingPage() {
   const [copiedAccount, setCopiedAccount] = React.useState(false)
   const [deposits, setDeposits] = React.useState<TransactionItem[]>([])
   const [isLoadingDeposits, setIsLoadingDeposits] = React.useState(true)
-  const [isSyncingDva, setIsSyncingDva] = React.useState(false)
-  const [syncStatusBanner, setSyncStatusBanner] = React.useState<string | null>(null)
 
   const loadDeposits = React.useCallback(async () => {
     setIsLoadingDeposits(true)
@@ -40,6 +38,20 @@ export default function BillingPage() {
     loadDeposits()
   }, [loadDeposits, environment])
 
+  // Auto-refresh balance & deposits every 15s while billing page is open
+  React.useEffect(() => {
+    if (environment !== "live") return
+    const timer = setInterval(() => {
+      refreshBalance()
+      ApiClient.getDeposits()
+        .then((data) => {
+          if (data) setDeposits(data)
+        })
+        .catch(() => {})
+    }, 15_000)
+    return () => clearInterval(timer)
+  }, [environment, refreshBalance])
+
   // Filter out any system refunds/reversals so only real funding events appear in deposit history
   const validDeposits = React.useMemo(() => {
     return deposits.filter((dep) => {
@@ -49,25 +61,6 @@ export default function BillingPage() {
       return dep.amount > 0 && !isRefund
     })
   }, [deposits])
-
-  const handleSyncDva = async () => {
-    setIsSyncingDva(true)
-    setSyncStatusBanner(null)
-    try {
-      const res = await ApiClient.syncDvaDeposits()
-      if (res.syncedCount > 0) {
-        setSyncStatusBanner(`Successfully credited ${res.syncedCount} deposit(s) totaling ₦${res.creditedAmount.toLocaleString()} to your balance!`)
-      } else {
-        setSyncStatusBanner(res.message || "All bank deposits are currently up to date.")
-      }
-      await refreshBalance()
-      await loadDeposits()
-    } catch (err: any) {
-      setSyncStatusBanner(err.message || "Failed to sync bank deposits.")
-    } finally {
-      setIsSyncingDva(false)
-    }
-  }
 
   const currentBalance =
     environment === "live"
@@ -310,18 +303,6 @@ export default function BillingPage() {
                   <h3 className="text-sm font-bold text-slate-900">{dva.bankName}</h3>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={handleSyncDva}
-                    disabled={isSyncingDva}
-                    className="px-2 py-0.5 text-[11px] font-semibold rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                    title="Check Paystack directly for any pending bank transfers"
-                  >
-                    <svg className={`w-3 h-3 ${isSyncingDva ? "animate-spin" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                    </svg>
-                    <span>{isSyncingDva ? "Syncing..." : "Sync Deposits"}</span>
-                  </button>
                   <Badge variant="verified" size="sm">
                     AUTO-CREDIT
                   </Badge>
@@ -396,23 +377,6 @@ export default function BillingPage() {
         </div>
       </div>
 
-      {/* Sync Status Alert Banner */}
-      {syncStatusBanner && (
-        <div className="flex items-center justify-between p-3.5 rounded-xl text-xs font-medium bg-emerald-50 border border-emerald-200 text-emerald-800">
-          <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            <span>{syncStatusBanner}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setSyncStatusBanner(null)}
-            className="text-xs font-semibold hover:opacity-70 cursor-pointer"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
       {/* Dedicated Wallet Deposit History Section */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-xs">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -431,18 +395,6 @@ export default function BillingPage() {
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleSyncDva}
-              disabled={isSyncingDva}
-              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <svg className={`w-3.5 h-3.5 ${isSyncingDva ? "animate-spin" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-              </svg>
-              <span>{isSyncingDva ? "Checking..." : "Sync Bank Deposits"}</span>
-            </button>
-
             <Link
               href="/dashboard/transactions"
               className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition-colors"

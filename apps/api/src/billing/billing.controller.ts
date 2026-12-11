@@ -166,7 +166,10 @@ export class BillingController {
       const amountNgx = (data.amount || 0) / 100;
       const customerEmail = data.customer?.email;
       const orgIdFromMeta = data.metadata?.org_id;
-      const dvaAccountNumber = data.dedicated_account?.account_number;
+      const dvaAccountNumber =
+        data.dedicated_account?.account_number ||
+        data.authorization?.receiver_bank_account_number ||
+        data.metadata?.receiver_account_number;
       const customerCode = data.customer?.customer_code;
       const channel = data.channel;
 
